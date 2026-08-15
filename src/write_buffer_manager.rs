@@ -2,47 +2,60 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use std::sync::{atomic::AtomicU64, Arc};
+use lsm_tree::{MemtableCharge, MemtableMutationOutcome};
+use std::sync::{Arc, Mutex};
 
-/// Keeps track of the size of the database's write buffer
+/// Tracks exact latest-installed logical memtable charge across the database.
 #[derive(Clone, Default, Debug)]
-pub struct WriteBufferManager(Arc<AtomicU64>);
-
-impl std::ops::Deref for WriteBufferManager {
-    type Target = AtomicU64;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+pub(crate) struct WriteBufferManager(Arc<Mutex<MemtableCharge>>);
 
 impl WriteBufferManager {
-    pub fn get(&self) -> u64 {
-        self.load(std::sync::atomic::Ordering::Acquire)
+    pub(crate) fn charge(&self) -> MemtableCharge {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    // Adds some bytes to the write buffer counter.
-    //
-    // Returns the counter *after* incrementing.
-    pub fn allocate(&self, n: u64) -> u64 {
-        let before = self.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
-        before + n
+    pub(crate) fn payload_bytes(&self) -> u64 {
+        self.charge().payload_bytes()
     }
 
-    // Frees some bytes from the write buffer counter.
-    //
-    // Returns the counter *after* decrementing.
-    pub fn free(&self, n: u64) -> u64 {
-        use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    /// Applies one exact latest-state mutation outcome.
+    pub(crate) fn apply_mutation(&self, outcome: MemtableMutationOutcome) -> MemtableCharge {
+        let mut current = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = current
+            .checked_sub(outcome.displaced())
+            .and_then(|charge| charge.checked_add(outcome.admitted()))
+            .expect("dependency mutation outcomes preserve exact logical accounting");
+        *current
+    }
 
-        loop {
-            let now = self.load(Acquire);
-            let subbed = now.saturating_sub(n);
+    /// Adds an exact recovered logical charge before the database is exposed.
+    pub(crate) fn install_recovered(&self, charge: MemtableCharge) -> MemtableCharge {
+        let mut current = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = current
+            .checked_add(charge)
+            .expect("admitted recovered logical charge cannot overflow");
+        *current
+    }
 
-            if self.compare_exchange(now, subbed, SeqCst, SeqCst).is_ok() {
-                return subbed;
-            }
-        }
+    /// Retires one exact logical charge removed by committed publication.
+    pub(crate) fn retire(&self, charge: MemtableCharge) -> MemtableCharge {
+        let mut current = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = current
+            .checked_sub(charge)
+            .expect("committed dependency discard cannot exceed installed logical charge");
+        *current
     }
 }
 
@@ -54,23 +67,33 @@ mod tests {
     #[test]
     fn write_buffer_manager_increment() {
         let m = WriteBufferManager::default();
-        m.allocate(5);
-        assert_eq!(m.get(), 5);
+        let residency = lsm_tree::MemtableResidency::new(20, 2);
+        let memtable = lsm_tree::Memtable::new(1, residency.clone());
+        let first = memtable
+            .insert(residency.admit_value(b"a", b"1234", 0).unwrap())
+            .unwrap();
+        m.apply_mutation(first);
+        assert_eq!(m.payload_bytes(), 5);
 
-        m.allocate(15);
-        assert_eq!(m.get(), 20);
+        let second = memtable
+            .insert(residency.admit_value(b"bb", b"567", 0).unwrap())
+            .unwrap();
+        m.apply_mutation(second);
+        assert_eq!(m.payload_bytes(), 10);
     }
 
     #[test]
     fn write_buffer_manager_decrement() {
         let m = WriteBufferManager::default();
-        m.allocate(20);
-        assert_eq!(m.get(), 20);
+        let residency = lsm_tree::MemtableResidency::new(20, 1);
+        let memtable = lsm_tree::Memtable::new(1, residency.clone());
+        let outcome = memtable
+            .insert(residency.admit_value(b"a", b"1234", 0).unwrap())
+            .unwrap();
+        m.apply_mutation(outcome);
+        assert_eq!(m.payload_bytes(), 5);
 
-        m.free(5);
-        assert_eq!(m.get(), 15);
-
-        m.free(20);
-        assert_eq!(m.get(), 0);
+        m.retire(memtable.active_logical_charge());
+        assert_eq!(m.payload_bytes(), 0);
     }
 }

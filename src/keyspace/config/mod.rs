@@ -18,3 +18,20 @@ pub trait DecodeConfig {
     where
         Self: Sized;
 }
+
+fn fixed_policy_payload(bytes: &[u8], item_width: usize) -> crate::Result<(usize, &[u8])> {
+    let (item_count, payload) = bytes.split_first().ok_or(crate::Error::unrecoverable())?;
+    if *item_count == 0 {
+        return Err(crate::Error::unrecoverable());
+    }
+
+    let item_count = usize::from(*item_count);
+    let expected_len = item_count
+        .checked_mul(item_width)
+        .ok_or(crate::Error::unrecoverable())?;
+    if payload.len() != expected_len {
+        return Err(crate::Error::unrecoverable());
+    }
+
+    Ok((item_count, payload))
+}

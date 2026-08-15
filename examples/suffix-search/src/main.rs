@@ -26,8 +26,8 @@ fn main() -> fjall::Result<()> {
 
             // We use a write batch to keep both keyspaces synchronized
             let mut batch = db.batch();
-            batch.insert(&items, &line, &line);
-            batch.insert(&items_rev, line.chars().rev().collect::<String>(), line);
+            batch.insert(&items, &line, &line)?;
+            batch.insert(&items_rev, line.chars().rev().collect::<String>(), line)?;
             batch.commit()?;
 
             if idx % 50_000 == 0 {

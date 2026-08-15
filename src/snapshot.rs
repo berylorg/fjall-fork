@@ -2,9 +2,12 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{snapshot_nonce::SnapshotNonce, Guard, Iter, Keyspace, Readable};
-use lsm_tree::{AbstractTree, SeqNo, UserValue};
-use std::ops::RangeBounds;
+use crate::{
+    read::{Cursor, OwnedRange, PointRead},
+    snapshot_nonce::SnapshotNonce,
+    Database, Keyspace,
+};
+use lsm_tree::{AbstractTree, SeqNo};
 
 /// A cross-keyspace snapshot
 ///
@@ -13,93 +16,89 @@ use std::ops::RangeBounds;
 /// For that reason, you should try to keep snapshots short-lived, and make sure they
 /// are not held somewhere *forever*.
 #[clippy::has_significant_drop]
-#[derive(Clone)]
 pub struct Snapshot {
     pub(crate) nonce: SnapshotNonce,
+    database: Database,
 }
 
 impl Snapshot {
-    pub(crate) fn new(nonce: SnapshotNonce) -> Self {
-        Self { nonce }
+    pub(crate) fn new(nonce: SnapshotNonce, database: Database) -> Self {
+        Self { nonce, database }
     }
 
     #[doc(hidden)]
     #[must_use]
-    pub fn seqno(&self) -> SeqNo {
+    pub(crate) fn seqno(&self) -> SeqNo {
         self.nonce.instant
     }
-}
 
-impl Readable for Snapshot {
-    fn get<K: AsRef<[u8]>>(
-        &self,
-        keyspace: impl AsRef<Keyspace>,
-        key: K,
-    ) -> crate::Result<Option<UserValue>> {
+    /// Selects one snapshot-visible record without acquiring its stored value.
+    ///
+    /// The selected metadata and later consuming acquisition remain bound to this snapshot and the
+    /// exact live keyspace handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a keyspace-identity error for a foreign or stale handle, or the direct mapped
+    /// storage failure surfaced during selection.
+    pub fn point<'origin>(
+        &'origin self,
+        keyspace: &'origin Keyspace,
+        key: &[u8],
+    ) -> crate::Result<Option<PointRead<'origin>>> {
+        self.database.supervisor.ensure_live_keyspace(keyspace)?;
         keyspace
-            .as_ref()
             .tree
-            .get(key, self.nonce.instant)
-            .map_err(Into::into)
+            .point(key, self.seqno(), None)
+            .map(|selected| selected.map(PointRead::from_storage))
+            .map_err(crate::Error::from_storage_read)
     }
 
-    fn contains_key<K: AsRef<[u8]>>(
-        &self,
-        keyspace: impl AsRef<Keyspace>,
-        key: K,
-    ) -> crate::Result<bool> {
+    /// Constructs a metadata-first cursor over one finite owned range.
+    ///
+    /// Exact keyspace identity and the configured endpoint ceilings are validated before the
+    /// dependency cursor is constructed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a keyspace-identity error for a foreign or stale handle, a typed policy denial for
+    /// an oversized endpoint, or the direct mapped storage failure surfaced during construction.
+    pub fn cursor<'origin>(
+        &'origin self,
+        keyspace: &'origin Keyspace,
+        range: OwnedRange,
+    ) -> crate::Result<Cursor<'origin>> {
+        self.database.supervisor.ensure_live_keyspace(keyspace)?;
+        self.database
+            .supervisor
+            .db_config
+            .storage_policy
+            .validate_range_bounds(range.bounds())?;
         keyspace
-            .as_ref()
             .tree
-            .contains_key(key, self.nonce.instant)
-            .map_err(Into::into)
+            .range(range.into_bounds(), self.seqno(), None)
+            .map(Cursor::from_storage)
+            .map_err(crate::Error::from_storage_read)
     }
 
-    fn first_key_value(&self, keyspace: impl AsRef<Keyspace>) -> Option<Guard> {
-        self.iter(keyspace).next()
-    }
-
-    fn last_key_value(&self, keyspace: impl AsRef<Keyspace>) -> Option<Guard> {
-        self.iter(keyspace).next_back()
-    }
-
-    fn size_of<K: AsRef<[u8]>>(
-        &self,
-        keyspace: impl AsRef<Keyspace>,
-        key: K,
-    ) -> crate::Result<Option<u32>> {
+    /// Constructs a metadata-first cursor over every visible record in one keyspace.
+    ///
+    /// This is the only endpoint-free public traversal route. It includes every snapshot-current
+    /// non-tombstone storage record without applying an application key filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a keyspace-identity error for a foreign or stale handle, or the direct mapped
+    /// storage failure surfaced during construction.
+    pub fn exhaustive<'origin>(
+        &'origin self,
+        keyspace: &'origin Keyspace,
+    ) -> crate::Result<Cursor<'origin>> {
+        self.database.supervisor.ensure_live_keyspace(keyspace)?;
         keyspace
-            .as_ref()
             .tree
-            .size_of(key, self.nonce.instant)
-            .map_err(Into::into)
-    }
-
-    fn iter(&self, keyspace: impl AsRef<Keyspace>) -> Iter {
-        let iter = keyspace.as_ref().tree.iter(self.nonce.instant, None);
-
-        Iter::new(self.nonce.clone(), iter)
-    }
-
-    fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(
-        &self,
-        keyspace: impl AsRef<Keyspace>,
-        range: R,
-    ) -> Iter {
-        let iter = keyspace
-            .as_ref()
-            .tree
-            .range(range, self.nonce.instant, None);
-
-        Iter::new(self.nonce.clone(), iter)
-    }
-
-    fn prefix<K: AsRef<[u8]>>(&self, keyspace: impl AsRef<Keyspace>, prefix: K) -> Iter {
-        let iter = keyspace
-            .as_ref()
-            .tree
-            .prefix(prefix, self.nonce.instant, None);
-
-        Iter::new(self.nonce.clone(), iter)
+            .cursor(self.seqno(), None)
+            .map(Cursor::from_storage)
+            .map_err(crate::Error::from_storage_read)
     }
 }

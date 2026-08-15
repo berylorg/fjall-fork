@@ -2,267 +2,343 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
+mod catalog;
+mod commit;
+pub(crate) mod filesystem;
+mod journal_admission;
+mod journal_replay;
+mod raw_identity;
+mod raw_journal;
+mod raw_record_validation;
+
 use crate::{
-    file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
+    db::DatabaseInner,
+    db_config::Config,
     journal::{
-        batch_reader::JournalBatchReader, manager::EvictionWatermark, reader::JournalReader,
+        manager::{EvictionWatermark, Item as JournalManagerItem, JournalManager},
+        reader::JournalRepair,
+        writer::PersistMode,
+        Journal,
     },
     keyspace::{
-        apply_to_base_config, options::CreateOptions as KeyspaceCreateOptions, InternalKeyspaceId,
+        options::CreateOptions as KeyspaceCreateOptions, tree_config as application_tree_config,
+        InternalKeyspaceId, KeyspaceKey, Keyspaces,
     },
+    locked_file::LockedFileGuard,
+    maintenance::{MaintenanceManager, RecoveredMaintenancePlan},
     meta_keyspace::MetaKeyspace,
+    snapshot_tracker::SnapshotTracker,
+    stats::Stats,
+    supervisor::{Supervisor, SupervisorInner},
+    worker_pool::WorkerPool,
+    write_buffer_manager::WriteBufferManager,
     Database, HashMap, Keyspace,
 };
-use lsm_tree::AbstractTree;
-use std::path::PathBuf;
+use catalog::{prepared_catalog_config_fields, prepared_catalog_entries, prepared_config_value};
+use lsm_tree::{
+    AbstractTree, MemtableCharge, MemtableMutationOutcome, PreparedOpen, SeqNo,
+    SequenceNumberCounter,
+};
+use std::sync::{atomic::AtomicUsize, Arc, Condvar, Mutex, RwLock};
 
-/// Recovers keyspaces
-pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::Result<()> {
-    let keyspaces_folder = db.config.path.join(KEYSPACES_FOLDER);
+struct PreparedKeyspace {
+    id: InternalKeyspaceId,
+    name: KeyspaceKey,
+    config: KeyspaceCreateOptions,
+    tree: PreparedOpen,
+    directory_seen: bool,
+}
 
-    log::trace!("Recovering keyspaces in {}", keyspaces_folder.display());
+struct RecoveredKeyspace {
+    id: InternalKeyspaceId,
+    name: KeyspaceKey,
+    config: KeyspaceCreateOptions,
+    tree: lsm_tree::AnyTree,
+}
 
-    #[expect(clippy::expect_used)]
-    let mut keyspaces_lock = db.supervisor.keyspaces.write().expect("lock is poisoned");
+struct PreparedWatermark {
+    keyspace_id: InternalKeyspaceId,
+    lsn: SeqNo,
+}
 
-    let mut highest_id = 1;
+struct PreparedSealedJournal {
+    id: crate::journal::JournalId,
+    size_in_bytes: u64,
+    watermarks: Vec<PreparedWatermark>,
+}
 
-    for dirent in std::fs::read_dir(&keyspaces_folder)? {
-        let dirent = dirent?;
-        let keyspace_path = dirent.path();
+struct PreparedJournalReplay {
+    original_size: u64,
+    watermarks: Vec<PreparedWatermark>,
+    cleared_keyspace_ids: Vec<InternalKeyspaceId>,
+    repair: Option<JournalRepair>,
+    highest_seqno: Option<SeqNo>,
+    highest_keyspace_id: Option<InternalKeyspaceId>,
+}
 
-        if dirent.file_type()?.is_file() {
-            log::warn!(
-                "Found stray file {} in keyspaces folder",
-                keyspace_path.display(),
-            );
-            continue;
-        }
+struct PreparedDatabase {
+    config: Config,
+    lock_file: LockedFileGuard,
+    seqno: SequenceNumberCounter,
+    visible_seqno: SequenceNumberCounter,
+    meta_tree: PreparedOpen,
+    keyspaces: Vec<PreparedKeyspace>,
+    journal: crate::journal::PreparedRecovery,
+    journal_repairs: Vec<JournalRepair>,
+    sealed_journals: Vec<PreparedSealedJournal>,
+    highest_keyspace_id: InternalKeyspaceId,
+    next_keyspace_id: InternalKeyspaceId,
+    next_seqno: SeqNo,
+    logical_memtable_charge: MemtableCharge,
+}
 
-        let keyspace_id = dirent
-            .file_name()
-            .to_str()
-            .expect("should be valid keyspace name")
-            .parse::<InternalKeyspaceId>()
-            .expect("should be valid integer");
+/// Recovers one database through a mutation-free, database-wide prepared candidate.
+pub(crate) fn recover_database(
+    config: Config,
+    lock_file: LockedFileGuard,
+) -> crate::Result<Database> {
+    let prepared = PreparedDatabase::prepare(config, lock_file)?;
+    #[cfg(feature = "test-faults")]
+    crate::test_faults::maybe_pause_recovery_before_commit();
+    prepared.finish()
+}
 
-        // NOTE: Is meta keyspace
-        if keyspace_id == 0 {
-            continue;
-        }
+impl PreparedDatabase {
+    #[expect(clippy::too_many_lines)]
+    fn prepare(config: Config, lock_file: LockedFileGuard) -> crate::Result<Self> {
+        let seqno = SequenceNumberCounter::default();
+        let visible_seqno = SequenceNumberCounter::default();
+        let keyspaces_path = filesystem::prepare_roots(&config.path)?;
+        let meta_path = keyspaces_path.join("0");
 
-        highest_id = highest_id.max(keyspace_id);
+        filesystem::require_recoverable_tree(&meta_path)?;
+        let journal = Journal::prepare_recovery(
+            &config.path,
+            config.journal_compression_type,
+            config.journal_compression_threshold,
+            config.storage_policy,
+        )?;
 
-        let Some(keyspace_name) = meta_keyspace.resolve_id(keyspace_id)? else {
-            log::debug!("Deleting unreferenced keyspace id={keyspace_id}");
-            std::fs::remove_dir_all(keyspace_path)?;
-            continue;
-        };
-
-        log::trace!("Recovering keyspace {keyspace_id}");
-
-        // NOTE: Check for marker, maybe the keyspace is not fully initialized
-        if !keyspace_path
-            .join(LSM_CURRENT_VERSION_MARKER)
-            .try_exists()?
-        {
-            log::debug!("Deleting uninitialized keyspace {keyspace_name:?}");
-            std::fs::remove_dir_all(keyspace_path)?;
-            continue;
-        }
-
-        let path = keyspaces_folder.join(keyspace_id.to_string());
-
-        let mut recovered_config = KeyspaceCreateOptions::from_kvs(keyspace_id, &db.meta_keyspace)?;
-
-        // Install compaction filter factory if needed
-        if let Some(f) = db
-            .config
-            .compaction_filter_factory_assigner
-            .as_ref()
-            .and_then(|f| f(&keyspace_name))
-        {
-            recovered_config = recovered_config.with_compaction_filter_factory(f);
-        }
-
-        let base_config = lsm_tree::Config::new(
-            path,
-            db.supervisor.seqno.clone(),
-            db.supervisor.snapshot_tracker.get_ref(),
-        )
-        .use_descriptor_table(db.config.descriptor_table.clone())
-        .use_cache(db.config.cache.clone());
-
-        let base_config = apply_to_base_config(base_config, &recovered_config);
-
-        let tree = base_config.open()?;
-
-        let keyspace = Keyspace::from_database(
-            keyspace_id,
-            db,
-            tree,
-            keyspace_name.clone(),
-            recovered_config,
+        let meta_config = crate::meta_keyspace::tree_config(
+            &config,
+            meta_path,
+            seqno.clone(),
+            visible_seqno.clone(),
         );
+        meta_config
+            .validate_output_configuration()
+            .map_err(crate::Error::from_storage_read)?;
+        let meta_tree = meta_config
+            .prepare_open()
+            .map_err(crate::Error::from_storage_read)?;
+        let mut catalog = prepared_catalog_entries(&meta_tree.tree(), config.storage_policy)?;
+        prepared_catalog_config_fields(&meta_tree.tree(), &mut catalog)?;
+        let inventory = filesystem::discover_keyspaces(&keyspaces_path, &mut catalog)?;
 
-        // Add keyspace to dictionary
-        keyspaces_lock.insert(keyspace_name.clone(), keyspace.clone());
+        let mut keyspaces = Vec::with_capacity(catalog.len());
+        for entry in catalog {
+            let path = keyspaces_path.join(entry.id.to_string());
+            filesystem::require_recoverable_tree(&path)?;
 
-        log::trace!("Recovered keyspace {keyspace_name:?}");
+            let recovered_config = KeyspaceCreateOptions::from_kvs(|name| {
+                prepared_config_value(&meta_tree.tree(), entry.id, name)
+            })?;
+            recovered_config.validate_fixed_format()?;
+            recovered_config.validate_storage_policy(config.storage_policy)?;
+            if entry.config_fields != recovered_config.expected_stored_fields() {
+                return Err(crate::Error::unrecoverable());
+            }
+
+            let application_config = application_tree_config(
+                &config,
+                path,
+                seqno.clone(),
+                visible_seqno.clone(),
+                &recovered_config,
+            );
+            application_config
+                .validate_output_configuration()
+                .map_err(crate::Error::from_storage_read)?;
+            let tree = application_config
+                .prepare_open()
+                .map_err(crate::Error::from_storage_read)?;
+            keyspaces.push(PreparedKeyspace {
+                id: entry.id,
+                name: entry.name,
+                config: recovered_config,
+                tree,
+                directory_seen: true,
+            });
+        }
+
+        let mut journal_repairs = Vec::with_capacity(journal.journal_count());
+        let mut sealed_journals = Vec::with_capacity(journal.sealed().len());
+        let mut highest_journal_seqno = None;
+        let mut highest_journal_keyspace_id = None;
+        let mut logical_memtable_charge = MemtableCharge::zero();
+        let mut replay_previous_seqno = None;
+        let raw_history = journal_admission::admit_raw_journal_history(
+            &journal,
+            &keyspaces,
+            config.storage_policy,
+            &config.memtable_residency,
+        )?;
+        #[cfg(feature = "test-faults")]
+        crate::test_faults::maybe_pause_recovery_after_admission();
+        let mut admitted_journals = raw_history.journals.into_iter();
+
+        for &journal_id in journal.sealed() {
+            let path = journal.revalidate_file(journal_id)?;
+            let admitted = admitted_journals
+                .next()
+                .ok_or(crate::Error::unrecoverable())?;
+            let replay = journal_replay::replay_journal(
+                journal_id,
+                &path,
+                admitted,
+                &mut keyspaces,
+                config.storage_policy,
+                true,
+                &mut logical_memtable_charge,
+                &mut replay_previous_seqno,
+            )?;
+            highest_journal_seqno = max_option(highest_journal_seqno, replay.highest_seqno);
+            highest_journal_keyspace_id =
+                max_option(highest_journal_keyspace_id, replay.highest_keyspace_id);
+            invalidate_prior_watermarks(&mut sealed_journals, &replay.cleared_keyspace_ids);
+            let size_in_bytes = replay
+                .repair
+                .as_ref()
+                .map_or(replay.original_size, JournalRepair::resulting_len);
+            if let Some(repair) = replay.repair {
+                journal_repairs.push(repair);
+            }
+            sealed_journals.push(PreparedSealedJournal {
+                id: journal_id,
+                size_in_bytes,
+                watermarks: replay.watermarks,
+            });
+        }
+
+        if let Some(journal_id) = journal.active_id() {
+            let active_path = journal.revalidate_file(journal_id)?;
+            let admitted = admitted_journals
+                .next()
+                .ok_or(crate::Error::unrecoverable())?;
+            let replay = journal_replay::replay_journal(
+                journal_id,
+                &active_path,
+                admitted,
+                &mut keyspaces,
+                config.storage_policy,
+                false,
+                &mut logical_memtable_charge,
+                &mut replay_previous_seqno,
+            )?;
+            highest_journal_seqno = max_option(highest_journal_seqno, replay.highest_seqno);
+            highest_journal_keyspace_id =
+                max_option(highest_journal_keyspace_id, replay.highest_keyspace_id);
+            invalidate_prior_watermarks(&mut sealed_journals, &replay.cleared_keyspace_ids);
+            if let Some(repair) = replay.repair {
+                journal_repairs.push(repair);
+            }
+        }
+        if admitted_journals.next().is_some() {
+            return Err(crate::Error::unrecoverable());
+        }
+
+        let next_keyspace_id = keyspaces
+            .iter()
+            .map(|keyspace| keyspace.id)
+            .max()
+            .unwrap_or(0)
+            .max(inventory.highest_keyspace_id)
+            .max(highest_journal_keyspace_id.unwrap_or(0))
+            .checked_add(1)
+            .ok_or(crate::Error::unrecoverable())?;
+        let next_seqno = candidate_next_seqno(&meta_tree, &keyspaces, highest_journal_seqno)?;
+
+        Ok(Self {
+            config,
+            lock_file,
+            seqno,
+            visible_seqno,
+            meta_tree,
+            keyspaces,
+            journal,
+            journal_repairs,
+            sealed_journals,
+            highest_keyspace_id: inventory.highest_keyspace_id,
+            next_keyspace_id,
+            next_seqno,
+            logical_memtable_charge,
+        })
     }
+}
 
-    db.keyspace_id_counter.set(highest_id + 1);
-
+fn apply_replay_outcome(
+    current: &mut MemtableCharge,
+    outcome: MemtableMutationOutcome,
+) -> crate::Result<()> {
+    *current = current
+        .checked_sub(outcome.displaced())
+        .and_then(|charge| charge.checked_add(outcome.admitted()))
+        .ok_or(crate::Error::unrecoverable())?;
     Ok(())
 }
 
-#[expect(clippy::too_many_lines)]
-pub fn recover_sealed_memtables(
-    db: &Database,
-    sealed_journal_paths: &[PathBuf],
+fn retire_replay_charge(
+    current: &mut MemtableCharge,
+    discarded: MemtableCharge,
 ) -> crate::Result<()> {
-    #[expect(clippy::expect_used)]
-    let mut journal_manager_lock = db
-        .supervisor
-        .journal_manager
-        .write()
-        .expect("lock is poisoned");
-
-    #[expect(clippy::expect_used)]
-    let keyspaces_lock = db.supervisor.keyspaces.read().expect("lock is poisoned");
-
-    for journal_path in sealed_journal_paths {
-        log::debug!("Recovering sealed journal: {}", journal_path.display());
-
-        let journal_size = journal_path.metadata()?.len();
-
-        log::debug!("Reading sealed journal at {}", journal_path.display());
-
-        let raw_reader = JournalReader::new(journal_path)?;
-        let reader = JournalBatchReader::new(raw_reader);
-
-        let mut watermarks: HashMap<InternalKeyspaceId, EvictionWatermark> = HashMap::default();
-
-        for batch in reader {
-            let batch = batch?;
-
-            for item in batch.items {
-                let Some(keyspace_name) = db.meta_keyspace.resolve_id(item.keyspace_id)? else {
-                    continue;
-                };
-
-                let Some(handle) = keyspaces_lock.get(&keyspace_name) else {
-                    continue;
-                };
-
-                let tree = &handle.tree;
-
-                watermarks
-                    .entry(item.keyspace_id)
-                    .and_modify(|prev| {
-                        prev.lsn = prev.lsn.max(batch.seqno);
-                    })
-                    .or_insert_with(|| EvictionWatermark {
-                        keyspace: handle.clone(),
-                        lsn: batch.seqno,
-                    });
-
-                match item.value_type {
-                    lsm_tree::ValueType::Value => {
-                        tree.insert(item.key, item.value, batch.seqno);
-                    }
-                    lsm_tree::ValueType::Tombstone => {
-                        tree.remove(item.key, batch.seqno);
-                    }
-                    lsm_tree::ValueType::WeakTombstone => {
-                        tree.remove_weak(item.key, batch.seqno);
-                    }
-                    lsm_tree::ValueType::Indirection => {
-                        unreachable!()
-                    }
-                }
-            }
-
-            for keyspace_id in &batch.cleared_keyspaces {
-                let Some(keyspace_name) = db.meta_keyspace.resolve_id(*keyspace_id)? else {
-                    continue;
-                };
-
-                let Some(handle) = keyspaces_lock.get(&keyspace_name) else {
-                    continue;
-                };
-
-                watermarks
-                    .entry(*keyspace_id)
-                    .and_modify(|prev| {
-                        prev.lsn = prev.lsn.max(batch.seqno);
-                    })
-                    .or_insert_with(|| EvictionWatermark {
-                        keyspace: handle.clone(),
-                        lsn: batch.seqno,
-                    });
-
-                handle.tree.clear().ok();
-            }
-        }
-
-        log::debug!("Sealing recovered memtables");
-        let mut recovered_count = 0;
-
-        for wm in watermarks.values() {
-            let tree = &wm.keyspace.tree;
-
-            let keyspace_lsn = tree.get_highest_persisted_seqno();
-
-            // IMPORTANT: Only apply sealed memtables to keyspaces
-            // that have a lower seqno to avoid double flushing
-            let should_skip_sealed_memtable =
-                keyspace_lsn.is_some_and(|keyspace_lsn| keyspace_lsn >= wm.lsn);
-
-            if should_skip_sealed_memtable {
-                log::trace!(
-                    "Keyspace {:?} has higher seqno ({keyspace_lsn:?}), skipping",
-                    wm.keyspace.name,
-                );
-
-                tree.clear_active_memtable();
-            } else if let Some(sealed_memtable) = tree.rotate_memtable() {
-                log::trace!("Sealed active memtable of keyspace {:?}", wm.keyspace.name);
-
-                assert_eq!(
-                    Some(wm.lsn),
-                    sealed_memtable.get_highest_seqno(),
-                    "memtable lsn does not match what was recovered - this is a bug",
-                );
-
-                // Maybe the memtable has a higher seqno, so try to set to maximum
-                let maybe_next_seqno = tree.get_highest_seqno().map(|x| x + 1).unwrap_or_default();
-                db.supervisor.seqno.fetch_max(maybe_next_seqno);
-
-                log::debug!("Database seqno is now {}", db.supervisor.seqno.get());
-
-                // IMPORTANT: Add sealed memtable size to current write buffer size
-                db.supervisor
-                    .write_buffer_size
-                    .allocate(sealed_memtable.size());
-
-                // TODO: unit test write buffer size after recovery
-
-                recovered_count += 1;
-            }
-        }
-
-        log::debug!("Recovered {recovered_count} sealed memtables");
-
-        // IMPORTANT: Add sealed journal to journal manager
-        journal_manager_lock.enqueue(crate::journal::manager::Item {
-            watermarks: watermarks.into_values().collect(),
-            path: journal_path.clone(),
-            size_in_bytes: journal_size,
-        });
-
-        log::debug!("Requeued sealed journal at {}", journal_path.display());
-    }
-
+    *current = current
+        .checked_sub(discarded)
+        .ok_or(crate::Error::unrecoverable())?;
     Ok(())
+}
+
+fn record_watermark(
+    watermarks: &mut HashMap<InternalKeyspaceId, SeqNo>,
+    keyspace_id: InternalKeyspaceId,
+    seqno: SeqNo,
+) {
+    watermarks
+        .entry(keyspace_id)
+        .and_modify(|previous| *previous = (*previous).max(seqno))
+        .or_insert(seqno);
+}
+
+fn max_option<T: Ord>(left: Option<T>, right: Option<T>) -> Option<T> {
+    left.max(right)
+}
+
+fn invalidate_prior_watermarks(
+    journals: &mut [PreparedSealedJournal],
+    cleared_keyspace_ids: &[InternalKeyspaceId],
+) {
+    for journal in journals {
+        journal
+            .watermarks
+            .retain(|watermark| !cleared_keyspace_ids.contains(&watermark.keyspace_id));
+    }
+}
+
+fn candidate_next_seqno(
+    meta_tree: &PreparedOpen,
+    keyspaces: &[PreparedKeyspace],
+    highest_journal_seqno: Option<SeqNo>,
+) -> crate::Result<SeqNo> {
+    let highest_seqno = keyspaces
+        .iter()
+        .filter_map(|keyspace| keyspace.tree.tree().get_highest_seqno())
+        .chain(meta_tree.tree().get_highest_seqno())
+        .chain(highest_journal_seqno)
+        .max();
+    let next_seqno = highest_seqno.map_or(Ok(0), |seqno| {
+        seqno
+            .checked_add(1)
+            .filter(|next| *next < 0x8000_0000_0000_0000)
+            .ok_or(crate::Error::unrecoverable())
+    })?;
+    Ok(next_seqno)
 }

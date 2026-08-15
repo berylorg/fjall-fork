@@ -2,13 +2,43 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{file::MAGIC_BYTES, keyspace::InternalKeyspaceId, Slice};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use lsm_tree::{
-    coding::{Decode, Encode},
-    CompressionType, SeqNo, UserKey, UserValue, ValueType,
-};
-use std::io::{Read, Write};
+#[cfg(test)]
+use crate::Slice;
+use crate::{file::MAGIC_BYTES, keyspace::InternalKeyspaceId};
+#[cfg(test)]
+use byteorder::ReadBytesExt;
+use byteorder::{LittleEndian, WriteBytesExt};
+#[cfg(test)]
+use lsm_tree::{coding::Decode, UserKey, UserValue};
+use lsm_tree::{coding::Encode, CompressionType, SeqNo, ValueType};
+#[cfg(test)]
+use std::io::Read;
+use std::io::Write;
+
+pub(crate) const ITEM_FIXED_BYTES: u64 = 1 + 1 + 1 + 8 + 2 + 4 + 4;
+pub(crate) const CLEAR_BYTES: u64 = 1 + 8;
+pub(crate) const START_BYTES: usize = 1 + 4 + 8;
+pub(crate) const END_BYTES: usize = 1 + 8 + MAGIC_BYTES.len();
+pub(crate) const ITEM_BODY_BYTES: usize = 1 + 1 + 8 + 2 + 4 + 4;
+pub(crate) const CLEAR_BODY_BYTES: usize = 8;
+
+pub(crate) fn checked_atomic_batch_append_bytes(
+    record_count: u64,
+    aggregate_key_value_bytes: u64,
+) -> Option<u64> {
+    if record_count == 0 {
+        return (aggregate_key_value_bytes == 0).then_some(0);
+    }
+
+    let marker_bytes = u64::try_from(START_BYTES)
+        .ok()?
+        .checked_add(u64::try_from(END_BYTES).ok()?)?;
+    let item_framing_bytes = ITEM_FIXED_BYTES.checked_mul(record_count)?;
+
+    marker_bytes
+        .checked_add(item_framing_bytes)?
+        .checked_add(aggregate_key_value_bytes)
+}
 
 /// Journal entry. Every batch is composed as a Start, followed by N items, followed by an End.
 ///
@@ -25,6 +55,7 @@ pub enum Entry {
         item_count: u32,
         seqno: SeqNo,
     },
+    #[cfg(test)]
     Item {
         keyspace_id: InternalKeyspaceId,
         key: UserKey,
@@ -102,7 +133,7 @@ impl TryFrom<u8> for Tag {
             2 => Ok(Item),
             3 => Ok(End),
             4 => Ok(Clear),
-            _ => Err(crate::Error::InvalidTag(("JournalMarkerTag", value))),
+            _ => Err(crate::Error::invalid_tag("JournalMarkerTag", value)),
         }
     }
 }
@@ -122,7 +153,9 @@ impl Entry {
     }
 
     pub(crate) fn encode_into<W: Write>(&self, writer: &mut W) -> Result<(), crate::Error> {
-        use Entry::{Clear, End, Item, Start};
+        #[cfg(test)]
+        use Entry::Item;
+        use Entry::{Clear, End, Start};
 
         match self {
             Start { item_count, seqno } => {
@@ -130,6 +163,7 @@ impl Entry {
                 writer.write_u32::<LittleEndian>(*item_count)?;
                 writer.write_u64::<LittleEndian>(*seqno)?;
             }
+            #[cfg(test)]
             Item {
                 keyspace_id,
                 key,
@@ -137,7 +171,8 @@ impl Entry {
                 value_type,
                 compression,
             } => {
-                serialize_marker_item(writer, *keyspace_id, key, value, *value_type, *compression)?;
+                serialize_marker_item(writer, *keyspace_id, key, value, *value_type, *compression)
+                    .map_err(crate::Error::from_storage_read)?;
             }
             End(val) => {
                 writer.write_u8(Tag::End.into())?;
@@ -156,6 +191,7 @@ impl Entry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_from<R: Read>(reader: &mut R) -> Result<Self, crate::Error> {
         match reader.read_u8()?.try_into()? {
             Tag::Start => {
@@ -167,9 +203,10 @@ impl Entry {
                 let value_type = reader.read_u8()?;
                 let value_type = value_type
                     .try_into()
-                    .map_err(|()| lsm_tree::Error::InvalidTag(("ValueType", value_type)))?;
+                    .map_err(|()| crate::Error::invalid_tag("ValueType", value_type))?;
 
-                let compression = CompressionType::decode_from(reader)?;
+                let compression = CompressionType::decode_from(reader)
+                    .map_err(crate::Error::from_storage_read)?;
 
                 // Read keyspace ID
                 let keyspace_id = reader.read_u64::<LittleEndian>()?;
@@ -202,12 +239,12 @@ impl Entry {
                         let size = lz4_flex::decompress_into(&compressed_value, &mut value)
                             .map_err(|e| {
                                 log::error!("LZ4 decompression failed: {e}");
-                                crate::Error::Decompress(CompressionType::Lz4)
+                                crate::Error::decompress(CompressionType::Lz4)
                             })?;
 
                         if size != value.len() {
                             log::error!("Decompressed size does not match expected value size");
-                            return Err(crate::Error::Decompress(CompressionType::Lz4));
+                            return Err(crate::Error::decompress(CompressionType::Lz4));
                         }
 
                         Slice::from(value.freeze())
@@ -230,7 +267,7 @@ impl Entry {
                 reader.read_exact(&mut magic)?;
 
                 if magic != MAGIC_BYTES {
-                    return Err(crate::Error::InvalidTrailer);
+                    return Err(crate::Error::invalid_trailer());
                 }
 
                 Ok(Self::End(checksum))
@@ -275,16 +312,11 @@ mod tests {
         let mut reader = &invalid_data[..];
         let result = Entry::decode_from(&mut reader);
 
-        match result {
-            Ok(_) => panic!("should error"),
-            Err(error) => match error {
-                crate::Error::Io(e) => match e.kind() {
-                    std::io::ErrorKind::UnexpectedEof => {}
-                    _ => panic!("should throw UnexpectedEof"),
-                },
-                _ => panic!("should throw UnexpectedEof"),
-            },
-        }
+        let error = result.expect_err("should error");
+        assert_eq!(
+            error.class(),
+            crate::ErrorClass::Io(std::io::ErrorKind::UnexpectedEof)
+        );
     }
 
     #[test]
@@ -295,12 +327,45 @@ mod tests {
         let mut reader = &invalid_data[..];
         let result = Entry::decode_from(&mut reader);
 
-        match result {
-            Ok(_) => panic!("should error"),
-            Err(error) => match error {
-                crate::Error::InvalidTag(("JournalMarkerTag", 5)) => {}
-                _ => panic!("should throw InvalidTag"),
+        let error = result.expect_err("should error");
+        assert_eq!(error.class(), crate::ErrorClass::Corruption);
+    }
+
+    #[test]
+    fn atomic_batch_append_calculation_matches_entry_encoder() {
+        let items = [
+            Entry::Item {
+                keyspace_id: 7,
+                key: vec![b'a', b'b'].into(),
+                value: vec![b'c'].into(),
+                value_type: ValueType::Value,
+                compression: CompressionType::None,
             },
+            Entry::Item {
+                keyspace_id: 9,
+                key: vec![b'd'].into(),
+                value: vec![b'e', b'f', b'g'].into(),
+                value_type: ValueType::Value,
+                compression: CompressionType::None,
+            },
+        ];
+        let payload_bytes = 7;
+        let actual_bytes = Entry::Start {
+            item_count: u32::try_from(items.len()).expect("test item count is representable"),
+            seqno: 1,
         }
+        .encode_into_vec()
+        .len()
+            + items
+                .iter()
+                .map(Entry::encode_into_vec)
+                .map(|encoded| encoded.len())
+                .sum::<usize>()
+            + Entry::End(0).encode_into_vec().len();
+
+        assert_eq!(
+            Some(u64::try_from(actual_bytes).expect("test encoded bytes are representable")),
+            checked_atomic_batch_append_bytes(2, payload_bytes),
+        );
     }
 }

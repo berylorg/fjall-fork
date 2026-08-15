@@ -18,7 +18,7 @@ fn main() -> fjall::Result<()> {
             let mut wtx = db.write_tx().unwrap();
             println!("Started tx1");
             std::thread::sleep(Duration::from_secs(3));
-            wtx.insert(&items, "a", "a");
+            wtx.insert(&items, "a", "a")?;
             wtx.commit()
         })
     };
@@ -31,7 +31,7 @@ fn main() -> fjall::Result<()> {
             let mut wtx = db.write_tx().unwrap();
             println!("Started tx2");
             std::thread::sleep(Duration::from_secs(3));
-            wtx.insert(&items, "b", "b");
+            wtx.insert(&items, "b", "b")?;
             wtx.commit()
         })
     };

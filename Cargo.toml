@@ -20,9 +20,7 @@ path = "src/lib.rs"
 [features]
 default = ["lz4"]
 lz4 = ["lsm-tree/lz4", "dep:lz4_flex"]
-bytes_1 = ["lsm-tree/bytes_1"]
-metrics = ["lsm-tree/metrics"]
-__internal_whitebox = []
+test-faults = ["lsm-tree/test-faults"]
 
 [dependencies]
 byteorder = { package = "byteorder-lite", version = "0.1.0" }
@@ -32,13 +30,11 @@ log = "0.4.27"
 tempfile = "3.20.0"
 dashmap = "6.1.0"
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
-lz4_flex = { version = "0.13.0", optional = true }
+lz4_flex = { path = "crates/lz4_flex", version = "0.13.0", optional = true }
 flume = { version = "0.12.0", default-features = false }
+fs-id = "0.2.0"
 
 [dev-dependencies]
 nanoid = "0.4.0"
 test-log = "0.2.18"
 rand = "0.10.0"
-
-[package.metadata.cargo-all-features]
-denylist = ["__internal_whitebox"]

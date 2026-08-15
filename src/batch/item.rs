@@ -3,22 +3,18 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::Keyspace;
-use lsm_tree::{UserKey, UserValue, ValueType};
+use lsm_tree::ValueType;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Item {
     /// Keyspace
     pub keyspace: Keyspace,
 
-    /// User-defined key - an arbitrary byte array
-    ///
-    /// Supports up to 2^16 bytes
-    pub key: UserKey,
+    /// Exact admitted user-key backing.
+    pub key: Box<[u8]>,
 
-    /// User-defined value - an arbitrary byte array
-    ///
-    /// Supports up to 65535 bytes
-    pub value: UserValue,
+    /// Exact admitted user-value backing.
+    pub value: Box<[u8]>,
 
     /// Tombstone marker - if this is true, the value has been deleted
     pub value_type: ValueType,
@@ -43,30 +39,16 @@ impl std::fmt::Debug for Item {
 }
 
 impl Item {
-    pub fn new<K: Into<UserKey>, V: Into<UserValue>>(
+    pub(super) fn from_admitted_owned(
         keyspace: Keyspace,
-        key: K,
-        value: V,
+        key: Box<[u8]>,
+        value: Box<[u8]>,
         value_type: ValueType,
     ) -> Self {
-        let k = key.into();
-        let v = value.into();
-
-        assert!(!k.is_empty());
-
-        assert!(
-            u16::try_from(k.len()).is_ok(),
-            "Keys can be up to 65535 bytes long"
-        );
-        assert!(
-            u32::try_from(v.len()).is_ok(),
-            "Values can be up to 2^32 bytes long"
-        );
-
         Self {
             keyspace,
-            key: k,
-            value: v,
+            key,
+            value,
             value_type,
         }
     }

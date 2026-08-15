@@ -70,7 +70,7 @@ fn main() -> fjall::Result<()> {
 
                         let task_id = std::str::from_utf8(&key).unwrap().to_owned();
 
-                        tx.remove_weak(&tasks, key);
+                        tx.remove_weak(&tasks, key)?;
 
                         if tx.commit()?.is_ok() {
                             counter.fetch_add(1, Relaxed);

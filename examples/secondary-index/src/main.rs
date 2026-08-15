@@ -11,12 +11,12 @@ fn create_item(
     year: u64,
 ) -> fjall::Result<()> {
     let id = nanoid!();
-    batch.insert(table, &id, format!("{name} [{year}]"));
+    batch.insert(table, &id, format!("{name} [{year}]"))?;
 
     let ts_bytes = year.to_be_bytes();
     let key = format_bytes!(b"{}\0{}", ts_bytes, id.as_bytes());
 
-    batch.insert(index, &key, "");
+    batch.insert(index, &key, "")?;
 
     Ok(())
 }

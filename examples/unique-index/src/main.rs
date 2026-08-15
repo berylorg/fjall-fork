@@ -26,8 +26,8 @@ fn maybe_create_item(
         return Err(Error::UniqueConstraintFailed);
     }
 
-    tx.insert(items, id, name);
-    tx.insert(uniq, name, id);
+    tx.insert(items, id, name)?;
+    tx.insert(uniq, name, id)?;
 
     tx.commit()?;
 

@@ -2,8 +2,8 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::keyspace::config::{DecodeConfig, EncodeConfig};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use crate::keyspace::config::{fixed_policy_payload, DecodeConfig, EncodeConfig};
+use byteorder::{LittleEndian, WriteBytesExt};
 
 impl EncodeConfig for crate::config::BlockSizePolicy {
     fn encode(&self) -> crate::Slice {
@@ -26,16 +26,16 @@ impl EncodeConfig for crate::config::BlockSizePolicy {
 }
 
 impl DecodeConfig for crate::config::BlockSizePolicy {
-    fn decode(mut bytes: &[u8]) -> crate::Result<Self> {
-        let len = bytes.read_u8()?;
-
-        let mut v = vec![];
-
-        for _ in 0..len {
-            v.push(bytes.read_u32::<LittleEndian>()?);
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        let (item_count, payload) = fixed_policy_payload(bytes, size_of::<u32>())?;
+        let mut policy = Vec::with_capacity(item_count);
+        for item in payload.chunks_exact(size_of::<u32>()) {
+            let encoded: [u8; size_of::<u32>()] =
+                item.try_into().map_err(|_| crate::Error::unrecoverable())?;
+            policy.push(u32::from_le_bytes(encoded));
         }
 
-        Ok(Self::new(v))
+        Ok(Self::new(policy))
     }
 }
 

@@ -14,10 +14,6 @@ pub fn run(
 ) -> crate::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
 
-    if keyspace.is_deleted.load(Relaxed) {
-        return Ok(());
-    }
-
     log::trace!(
         "Checking compaction strategy for keyspace {:?}",
         keyspace.name,
@@ -38,7 +34,7 @@ pub fn run(
         log::error!("Compaction failed: {e:?}");
         stats.active_compaction_count.fetch_sub(1, Relaxed);
 
-        return Err(e.into());
+        return Err(crate::Error::from_storage_mutation(e));
     }
 
     // TODO: we need feedback from the compaction strategy...

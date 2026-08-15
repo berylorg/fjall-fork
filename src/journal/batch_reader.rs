@@ -2,10 +2,10 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::reader::JournalReader;
+use super::reader::{JournalReader, JournalRepair};
 use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
-use std::{fs::OpenOptions, hash::Hasher};
+use std::hash::Hasher;
 
 #[derive(Debug)]
 pub struct ReadBatchItem {
@@ -48,25 +48,21 @@ impl JournalBatchReader {
         }
     }
 
-    // TODO: reallocate space
-    fn truncate_to(&self, last_valid_pos: u64) -> crate::Result<()> {
-        log::trace!("Truncating journal to {last_valid_pos}");
-
-        // TODO: on windows, reading file probably needs to be closed first...?
-
-        let file = OpenOptions::new().write(true).open(&self.reader.path)?;
-        file.set_len(last_valid_pos)?;
-        file.sync_all()?;
-
-        Ok(())
+    pub(crate) fn into_repair(self) -> Option<JournalRepair> {
+        self.reader.into_repair()
     }
 
-    fn on_close(&self) -> crate::Result<()> {
+    fn repair_to(&mut self, last_valid_pos: u64) -> crate::Result<()> {
+        log::trace!("Repairing journal tail to {last_valid_pos}");
+        self.reader.repair_to(last_valid_pos)
+    }
+
+    fn on_close(&mut self) -> crate::Result<()> {
         if self.is_in_batch {
             log::debug!("Invalid batch: missing terminator, but last batch, so probably incomplete, discarding to keep atomicity");
 
             // Discard batch
-            self.truncate_to(self.last_valid_pos)?;
+            self.repair_to(self.last_valid_pos)?;
         }
 
         Ok(())
@@ -78,8 +74,6 @@ impl Iterator for JournalBatchReader {
 
     #[expect(clippy::too_many_lines)]
     fn next(&mut self) -> Option<Self::Item> {
-        use crate::Error::JournalRecovery;
-
         loop {
             let Some(item) = self.reader.next() else {
                 fail_iter!(self.on_close());
@@ -95,7 +89,7 @@ impl Iterator for JournalBatchReader {
                         log::debug!("Invalid batch: found batch start inside batch");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        fail_iter!(self.repair_to(self.last_valid_pos));
 
                         return None;
                     }
@@ -107,7 +101,7 @@ impl Iterator for JournalBatchReader {
                 Entry::End(expected_checksum) => {
                     if self.batch_counter > 0 {
                         log::error!("Invalid batch: insufficient length");
-                        return Some(Err(JournalRecovery(
+                        return Some(Err(crate::Error::journal_recovery(
                             JournalRecoveryError::InsufficientLength,
                         )));
                     }
@@ -116,7 +110,7 @@ impl Iterator for JournalBatchReader {
                         log::error!("Invalid batch: found end marker without start marker");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        fail_iter!(self.repair_to(self.last_valid_pos));
 
                         return None;
                     }
@@ -126,7 +120,9 @@ impl Iterator for JournalBatchReader {
 
                     if got_checksum != expected_checksum {
                         log::error!("Invalid batch: checksum check failed, expected: {expected_checksum}, got: {got_checksum}");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::ChecksumMismatch)));
+                        return Some(Err(crate::Error::journal_recovery(
+                            JournalRecoveryError::ChecksumMismatch,
+                        )));
                     }
 
                     // Reset all variables
@@ -159,21 +155,22 @@ impl Iterator for JournalBatchReader {
                     };
                     let mut bytes = Vec::with_capacity(100);
                     fail_iter!(item.encode_into(&mut bytes));
-
                     self.checksum_builder.update(&bytes);
 
                     if !self.is_in_batch {
                         log::debug!("Invalid batch: found end marker without start marker");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        fail_iter!(self.repair_to(self.last_valid_pos));
 
                         return None;
                     }
 
                     if self.batch_counter == 0 {
                         log::error!("Invalid batch: Expected end marker (too many items in batch)");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
+                        return Some(Err(crate::Error::journal_recovery(
+                            JournalRecoveryError::TooManyItems,
+                        )));
                     }
 
                     self.batch_counter -= 1;
@@ -189,21 +186,22 @@ impl Iterator for JournalBatchReader {
                     let entry = Entry::Clear { keyspace_id };
                     let mut bytes = Vec::with_capacity(16);
                     fail_iter!(entry.encode_into(&mut bytes));
-
                     self.checksum_builder.update(&bytes);
 
                     if !self.is_in_batch {
                         log::debug!("Invalid batch: found clear marker without start marker");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        fail_iter!(self.repair_to(self.last_valid_pos));
 
                         return None;
                     }
 
                     if self.batch_counter == 0 {
                         log::error!("Invalid batch: Expected end marker (too many items in batch)");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
+                        return Some(Err(crate::Error::journal_recovery(
+                            JournalRecoveryError::TooManyItems,
+                        )));
                     }
 
                     self.batch_counter -= 1;

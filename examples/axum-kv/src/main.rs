@@ -42,7 +42,7 @@ async fn insert_batch(
 
         if let Some(remove) = &body.remove {
             for key in remove {
-                batch.remove(&state.tree, key.clone());
+                batch.remove(&state.tree, key.clone())?;
             }
         }
 
@@ -52,7 +52,7 @@ async fn insert_batch(
                     &state.tree,
                     item.0.clone(),
                     serde_json::to_string(&item.1).unwrap(),
-                );
+                )?;
             }
         }
 

@@ -2,12 +2,9 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::keyspace::config::{DecodeConfig, EncodeConfig};
-use byteorder::{ReadBytesExt, WriteBytesExt};
-use lsm_tree::{
-    coding::{Decode, Encode},
-    CompressionType,
-};
+use crate::keyspace::config::{fixed_policy_payload, DecodeConfig, EncodeConfig};
+use byteorder::WriteBytesExt;
+use lsm_tree::{coding::Encode, CompressionType};
 
 impl EncodeConfig for crate::config::CompressionPolicy {
     fn encode(&self) -> crate::Slice {
@@ -30,16 +27,20 @@ impl EncodeConfig for crate::config::CompressionPolicy {
 }
 
 impl DecodeConfig for crate::config::CompressionPolicy {
-    fn decode(mut bytes: &[u8]) -> crate::Result<Self> {
-        let len = bytes.read_u8()?;
-
-        let mut v = vec![];
-
-        for _ in 0..len {
-            v.push(CompressionType::decode_from(&mut bytes)?);
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        let (item_count, payload) = fixed_policy_payload(bytes, size_of::<u8>())?;
+        let mut policy = Vec::with_capacity(item_count);
+        for tag in payload {
+            let compression = match tag {
+                0 => CompressionType::None,
+                #[cfg(feature = "lz4")]
+                1 => CompressionType::Lz4,
+                _ => return Err(crate::Error::unrecoverable()),
+            };
+            policy.push(compression);
         }
 
-        Ok(Self::new(v))
+        Ok(Self::new(policy))
     }
 }
 

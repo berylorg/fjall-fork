@@ -2,55 +2,41 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::path::absolute_path;
-use lsm_tree::{Cache, CompressionType, DescriptorTable};
+use crate::StoragePolicy;
+use lsm_tree::{Cache, CompressionType, DescriptorTable, MemtableResidency};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-pub type CompactionFilterAssigner =
-    Arc<dyn Fn(&str) -> Option<Arc<dyn lsm_tree::compaction::filter::Factory>> + Send + Sync>;
+pub(crate) const MAINTENANCE_WORKER_COUNT: usize = 2;
 
 /// Global database configuration
-#[derive(Clone)]
 pub struct Config {
     /// Base path of database
     pub(crate) path: PathBuf,
 
-    /// When true, the path will be deleted upon drop
-    pub(crate) clean_path_on_drop: bool,
+    /// Immutable bounded-storage policy shared by every tree in the database.
+    pub(crate) storage_policy: StoragePolicy,
 
-    #[doc(hidden)]
-    pub cache: Arc<Cache>,
+    /// Shared physical owner for metadata and application memtable records.
+    pub(crate) memtable_residency: MemtableResidency,
+
+    pub(crate) cache: Arc<Cache>,
 
     /// Descriptor table that will be shared between keyspaces
     pub(crate) descriptor_table: Option<Arc<DescriptorTable>>,
 
-    /// Max size of all journals in bytes
-    pub(crate) max_journaling_size_in_bytes: u64, // TODO: should be configurable during runtime: AtomicU64
+    /// Fixed rotation threshold for accumulated journal bytes.
+    pub(crate) max_journaling_size_in_bytes: u64,
 
-    /// Max size of all active memtables
-    ///
-    /// This can be used to cap the memory usage if there are
-    /// many (possibly inactive) keyspaces.
-    pub(crate) max_write_buffer_size_in_bytes: Option<u64>, // TODO: should be configurable during runtime: AtomicU64
-
-    pub(crate) manual_journal_persist: bool,
-
-    /// Number of concurrent worker threads
-    pub(crate) worker_threads: usize,
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) suppress_maintenance_workers_for_test: bool,
 
     pub(crate) journal_compression_type: CompressionType,
 
     pub(crate) journal_compression_threshold: usize,
-
-    // pub(crate) journal_recovery_mode: RecoveryMode,
-    //
-    pub(crate) compaction_filter_factory_assigner: Option<CompactionFilterAssigner>,
 }
-
-const DEFAULT_CPU_CORES: usize = 4;
 
 fn get_open_file_limit() -> usize {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -64,20 +50,33 @@ fn get_open_file_limit() -> usize {
 }
 
 impl Config {
-    /// Creates a new configuration
-    pub fn new(path: &Path) -> Self {
-        let queried_cores = std::thread::available_parallelism().map(usize::from);
-        let worker_threads = queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES);
+    /// Creates a checked, single-use database configuration.
+    ///
+    /// The storage policy is validated before the path is examined. `path` must already be
+    /// absolute; this constructor never resolves a relative path through process-global state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration-class error when the path is relative or the supplied storage
+    /// policy is invalid. Inspect [`crate::Error::class`] for the stable public classification;
+    /// configuration failures do not carry a commit state.
+    pub fn new(storage_policy: StoragePolicy, path: &Path) -> crate::Result<Self> {
+        storage_policy.validate()?;
+        if !path.is_absolute() {
+            return Err(crate::Error::database_path_not_absolute());
+        }
 
-        Self {
-            path: absolute_path(path),
-            clean_path_on_drop: false,
+        let config = Self {
+            path: path.to_path_buf(),
+            storage_policy,
+            memtable_residency: MemtableResidency::new(
+                storage_policy.retained_memtable_payload_bytes(),
+                storage_policy.retained_memtable_record_count(),
+            ),
             descriptor_table: Some(Arc::new(DescriptorTable::new(get_open_file_limit()))),
-            max_write_buffer_size_in_bytes: None,
             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
-            worker_threads,
-            // journal_recovery_mode: RecoveryMode::default(),
-            manual_journal_persist: false,
+            #[cfg(any(test, feature = "test-faults"))]
+            suppress_maintenance_workers_for_test: false,
 
             #[cfg(not(feature = "lz4"))]
             journal_compression_type: CompressionType::None,
@@ -87,9 +86,32 @@ impl Config {
 
             journal_compression_threshold: 4_096,
 
-            cache: Arc::new(Cache::with_capacity_bytes(/* 32 MiB */ 32 * 1_024 * 1_024)),
+            cache: Arc::new(Cache::with_capacity_bytes(
+                storage_policy
+                    .database_limits()
+                    .shared_block_cache_bytes(),
+            )),
+        };
+        config.validate()?;
+        Ok(config)
+    }
 
-            compaction_filter_factory_assigner: None,
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        self.storage_policy.validate()?;
+        crate::meta_keyspace::validate_output_configuration(self)?;
+        Ok(())
+    }
+
+    pub(crate) const fn maintenance_worker_count(&self) -> usize {
+        MAINTENANCE_WORKER_COUNT
+    }
+
+    pub(crate) fn maintenance_workers_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "test-faults"))]
+        if self.suppress_maintenance_workers_for_test {
+            return false;
         }
+
+        true
     }
 }

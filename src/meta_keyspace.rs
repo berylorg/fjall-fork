@@ -2,10 +2,16 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{db::Keyspaces, keyspace::InternalKeyspaceId, Keyspace};
-use byteview::StrView;
-use lsm_tree::{AbstractTree, AnyTree, SeqNo, SequenceNumberCounter, UserValue};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use crate::{
+    keyspace::InternalKeyspaceId, snapshot_tracker::SnapshotTracker, stats::Stats, Keyspace,
+};
+use lsm_tree::{AbstractTree, AnyIngestion, AnyTree, SeqNo, SequenceNumberCounter, UserValue};
+use std::{path::PathBuf, sync::atomic::Ordering::Relaxed, time::Instant};
+
+pub(crate) enum CatalogPublicationOutcome {
+    Durable,
+    Committed(crate::Error),
+}
 
 pub fn encode_config_key(
     keyspace_id: InternalKeyspaceId,
@@ -19,70 +25,231 @@ pub fn encode_config_key(
     key.into()
 }
 
+pub(crate) fn tree_config(
+    config: &crate::Config,
+    path: PathBuf,
+    seqno: SequenceNumberCounter,
+    visible_seqno: SequenceNumberCounter,
+) -> lsm_tree::Config {
+    lsm_tree::Config::new(
+        config.storage_policy.read_limits(),
+        config.memtable_residency.clone(),
+        path,
+        seqno,
+        visible_seqno,
+    )
+    .use_cache(config.cache.clone())
+    .use_descriptor_table(config.descriptor_table.clone())
+    .expect_point_read_hits(true)
+    .data_block_size_policy(crate::config::BlockSizePolicy::all(4_096))
+    .data_block_hash_ratio_policy(crate::config::HashRatioPolicy::all(8.0))
+    .data_block_compression_policy(crate::config::CompressionPolicy::disabled())
+    .data_block_restart_interval_policy(crate::config::RestartIntervalPolicy::all(1))
+    .index_block_compression_policy(crate::config::CompressionPolicy::disabled())
+    .filter_policy(crate::config::FilterPolicy::new([
+        lsm_tree::config::FilterPolicyEntry::Bloom(
+            lsm_tree::config::BloomConstructionPolicy::FalsePositiveRate(0.0001),
+        ),
+        lsm_tree::config::FilterPolicyEntry::Bloom(
+            lsm_tree::config::BloomConstructionPolicy::FalsePositiveRate(0.01),
+        ),
+    ]))
+}
+
+pub(crate) fn validate_output_configuration(config: &crate::Config) -> crate::Result<()> {
+    tree_config(
+        config,
+        config.path.clone(),
+        SequenceNumberCounter::default(),
+        SequenceNumberCounter::default(),
+    )
+    .validate_output_configuration()
+    .map_err(crate::Error::from_storage_read)
+}
+
 /// The meta keyspace keeps mappings of keyspace names to their internal IDs and configurations
 ///
 /// The meta keyspace is always keyspace #0.
 #[derive(Clone)]
 pub struct MetaKeyspace {
     inner: AnyTree,
-
-    /// Dictionary of all keyspaces
-    #[doc(hidden)]
-    pub keyspaces: Arc<RwLock<Keyspaces>>,
-
-    seqno_generator: SequenceNumberCounter,
-    visible_seqno: SequenceNumberCounter,
 }
 
 impl MetaKeyspace {
-    pub(crate) fn new(
-        inner: AnyTree,
-        keyspaces: Arc<RwLock<Keyspaces>>,
-        seqno_generator: SequenceNumberCounter,
-        visible_seqno: SequenceNumberCounter,
-    ) -> Self {
-        Self {
-            inner,
-            keyspaces,
-            seqno_generator,
-            visible_seqno,
+    pub(crate) fn new(inner: AnyTree) -> Self {
+        Self { inner }
+    }
+
+    fn finish_publication(
+        ingestion: AnyIngestion<'_>,
+        gc_watermark: SeqNo,
+    ) -> crate::Result<CatalogPublicationOutcome> {
+        match ingestion.finish_on_empty_memtables(gc_watermark) {
+            Ok(_) => Ok(CatalogPublicationOutcome::Durable),
+            Err(error @ lsm_tree::Error::IngestionDurabilityAfterCommit { .. }) => Ok(
+                CatalogPublicationOutcome::Committed(crate::Error::from_storage_with_commit_state(
+                    error,
+                    crate::CommitState::Committed,
+                )),
+            ),
+            Err(error) => Err(crate::Error::from_storage_mutation(error)),
         }
     }
 
-    #[cfg(test)]
-    fn len(&self) -> crate::Result<usize> {
-        self.inner.len(SeqNo::MAX, None).map_err(Into::into)
+    pub(crate) fn publication_source_requirement(&self) -> crate::Result<u64> {
+        if !self.inner.active_memtable().is_empty() || self.inner.sealed_memtable_count() != 0 {
+            return Err(crate::Error::unrecoverable());
+        }
+
+        self.persisted_run_count()?
+            .checked_add(2)
+            .ok_or(crate::Error::unrecoverable())
     }
 
-    pub(crate) fn get_kv_for_config(
+    pub(crate) fn publication_l0_run_requirement(&self) -> crate::Result<u64> {
+        let version = self.inner.current_version();
+        let l0 = version
+            .iter_levels()
+            .next()
+            .ok_or(crate::Error::unrecoverable())?;
+        u64::try_from(l0.run_count())
+            .map_err(|_| crate::Error::unrecoverable())?
+            .checked_add(1)
+            .ok_or(crate::Error::unrecoverable())
+    }
+
+    pub(crate) fn publication_headroom_available(
+        &self,
+        max_merge_sources: u32,
+    ) -> crate::Result<bool> {
+        Ok(
+            self.publication_source_requirement()? <= u64::from(max_merge_sources)
+                && self.publication_l0_run_requirement()? <= u64::from(u8::MAX),
+        )
+    }
+
+    pub(crate) fn has_compaction_debt(&self) -> crate::Result<bool> {
+        Ok(self.persisted_run_count()? > 1)
+    }
+
+    pub(crate) fn run_compaction(
+        &self,
+        snapshot_tracker: &SnapshotTracker,
+        stats: &Stats,
+    ) -> crate::Result<()> {
+        if !self.has_compaction_debt()? {
+            return Ok(());
+        }
+
+        stats.active_compaction_count.fetch_add(1, Relaxed);
+        let start = Instant::now();
+        let result = self
+            .inner
+            .major_compact(u64::MAX, snapshot_tracker.get_seqno_safe_to_gc())
+            .map_err(crate::Error::from_storage_mutation);
+        stats.active_compaction_count.fetch_sub(1, Relaxed);
+
+        result?;
+
+        #[expect(clippy::cast_possible_truncation)]
+        stats
+            .time_compacting
+            .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        stats.compactions_completed.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn persisted_run_count(&self) -> crate::Result<u64> {
+        self.inner
+            .current_version()
+            .iter_levels()
+            .try_fold(0u64, |count, level| {
+                count
+                    .checked_add(
+                        u64::try_from(level.run_count())
+                            .map_err(|_| crate::Error::unrecoverable())?,
+                    )
+                    .ok_or(crate::Error::unrecoverable())
+            })
+    }
+
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn l0_run_count(&self) -> crate::Result<u64> {
+        let version = self.inner.current_version();
+        let l0 = version
+            .iter_levels()
+            .next()
+            .ok_or(crate::Error::unrecoverable())?;
+        u64::try_from(l0.run_count()).map_err(|_| crate::Error::unrecoverable())
+    }
+
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn table_count(&self) -> crate::Result<u64> {
+        u64::try_from(self.inner.current_version().table_count())
+            .map_err(|_| crate::Error::unrecoverable())
+    }
+
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn persist_withdrawn_inline_format(
         &self,
         keyspace_id: InternalKeyspaceId,
-        name: &str,
-    ) -> crate::Result<Option<UserValue>> {
-        let key = encode_config_key(keyspace_id, name);
-        self.inner.get(key, SeqNo::MAX).map_err(Into::into)
+        snapshot_tracker: &SnapshotTracker,
+    ) -> crate::Result<()> {
+        const SEPARATION_FIELDS: [&str; 6] = [
+            "blob",
+            "blob_age_cutoff",
+            "blob_compression",
+            "blob_file_target_size",
+            "blob_separation_threshold",
+            "blob_staleness_threshold",
+        ];
+
+        let mut ingestion = self
+            .inner
+            .ingestion()
+            .map_err(crate::Error::from_storage_mutation)?;
+        for field in SEPARATION_FIELDS {
+            ingestion
+                .write_tombstone(encode_config_key(keyspace_id, field))
+                .map_err(crate::Error::from_storage_mutation)?;
+        }
+
+        match Self::finish_publication(ingestion, snapshot_tracker.get_seqno_safe_to_gc())? {
+            CatalogPublicationOutcome::Durable => Ok(()),
+            CatalogPublicationOutcome::Committed(error) => Err(error),
+        }
     }
 
-    fn maintenance(&self) -> crate::Result<()> {
-        self.inner
-            .compact(
-                Arc::new(
-                    crate::compaction::Leveled::default()
-                        .with_l0_threshold(2)
-                        .with_level_ratio_policy(vec![20.0]),
-                ),
-                0,
+    #[cfg(feature = "test-faults")]
+    pub(crate) fn persist_noncanonical_separation_threshold(
+        &self,
+        keyspace_id: InternalKeyspaceId,
+        snapshot_tracker: &SnapshotTracker,
+        threshold: u32,
+    ) -> crate::Result<()> {
+        let mut ingestion = self
+            .inner
+            .ingestion()
+            .map_err(crate::Error::from_storage_mutation)?;
+        ingestion
+            .write(
+                encode_config_key(keyspace_id, "blob_separation_threshold"),
+                threshold.to_le_bytes(),
             )
-            .map_err(Into::into)
+            .map_err(crate::Error::from_storage_mutation)?;
+
+        match Self::finish_publication(ingestion, snapshot_tracker.get_seqno_safe_to_gc())? {
+            CatalogPublicationOutcome::Durable => Ok(()),
+            CatalogPublicationOutcome::Committed(error) => Err(error),
+        }
     }
 
     pub(crate) fn create_keyspace(
         &self,
         keyspace_id: InternalKeyspaceId,
         name: &str,
-        keyspace: Keyspace,
-        mut keyspaces: RwLockWriteGuard<'_, Keyspaces>,
-    ) -> crate::Result<()> {
+        keyspace: &Keyspace,
+    ) -> crate::Result<CatalogPublicationOutcome> {
         let mut kvs = keyspace.config.encode_kvs(keyspace_id);
 
         kvs.push({
@@ -106,285 +273,20 @@ impl MetaKeyspace {
             );
         }
 
-        let mut ingestion = self.inner.ingestion()?;
+        let mut ingestion = self
+            .inner
+            .ingestion()
+            .map_err(crate::Error::from_storage_mutation)?;
 
         for kv in kvs {
-            ingestion.write(kv.0, kv.1)?;
+            ingestion
+                .write(kv.0, kv.1)
+                .map_err(crate::Error::from_storage_mutation)?;
         }
 
-        ingestion.finish()?;
-
-        keyspaces.insert(name.into(), keyspace);
-
-        self.maintenance()
-            .inspect_err(|e| {
-                log::warn!("Meta keyspace maintenance failed: {e:?}");
-            })
-            .ok();
-
-        Ok(())
-    }
-
-    pub(crate) fn remove_keyspace(&self, name: &str) -> crate::Result<()> {
-        let mut lock = self.keyspaces.write().expect("lock is poisoned");
-
-        let Some(keyspace) = lock.get(name) else {
-            return Ok(());
-        };
-
-        let seqno = self.seqno_generator.next();
-
-        let mut ingestion = self.inner.ingestion()?;
-        {
-            // Remove all config KVs
-            let pfx: Vec<u8> = {
-                let mut v = vec![];
-                v.push(b'c');
-                v.extend(keyspace.id.to_be_bytes());
-                v
-            };
-
-            for config_kv in self.inner.prefix(pfx, SeqNo::MAX, None) {
-                use lsm_tree::Guard;
-
-                let key = config_kv.key()?;
-                ingestion.write_tombstone(key)?;
-            }
-
-            // Remove ID -> name mapping
-            let mut key: Vec<u8> =
-                Vec::with_capacity(std::mem::size_of::<InternalKeyspaceId>() + 1);
-            key.push(b'n');
-            key.extend(keyspace.id.to_be_bytes());
-            ingestion.write_tombstone(key)?;
-        }
-        ingestion.finish()?;
-
-        self.visible_seqno.fetch_max(seqno + 1);
-
-        lock.remove(name);
-
-        self.maintenance()
-            .inspect_err(|e| {
-                log::warn!("Meta keyspace maintenance failed: {e:?}");
-            })
-            .ok();
-
-        Ok(())
-    }
-
-    pub(crate) fn resolve_id(&self, id: InternalKeyspaceId) -> crate::Result<Option<StrView>> {
-        #[expect(unsafe_code, clippy::indexing_slicing)]
-        let key = {
-            let mut builder = unsafe {
-                lsm_tree::Slice::builder_unzeroed(std::mem::size_of::<InternalKeyspaceId>() + 1)
-            };
-            builder[0] = b'n';
-            builder[1..].copy_from_slice(&id.to_be_bytes());
-            builder.freeze()
-        };
-
-        Ok(self.inner.get(key, SeqNo::MAX)?.map(|v| {
-            #[expect(clippy::expect_used, reason = "keyspace open only accepts &str")]
-            let name = std::str::from_utf8(&v).expect("should be utf-8");
-
-            name.into()
-        }))
-    }
-
-    pub(crate) fn keyspace_exists(&self, name: &str) -> bool {
-        self.keyspaces
-            .read()
-            .expect("lock is poisoned")
-            .contains_key(name)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{Database, Guard, KeyspaceCreateOptions, Readable, SingleWriterTxDatabase};
-    use test_log::test;
-
-    const ITEM_COUNT: usize = 10;
-
-    #[test]
-    fn keyspace_delete() -> crate::Result<()> {
-        let folder = tempfile::tempdir()?;
-
-        let path;
-
-        {
-            let db = Database::builder(&folder).open()?;
-
-            assert_eq!(0, db.meta_keyspace.len()?);
-
-            let tree = db.keyspace("default", KeyspaceCreateOptions::default)?;
-            path = tree.path().to_path_buf();
-
-            assert!(path.try_exists()?);
-            assert!(db.meta_keyspace.len()? > 0);
-
-            for x in 0..ITEM_COUNT as u64 {
-                let key = x.to_be_bytes();
-                let value = nanoid::nanoid!();
-                tree.insert(key, value.as_bytes())?;
-            }
-
-            for x in 0..ITEM_COUNT as u64 {
-                let key: [u8; 8] = (x + ITEM_COUNT as u64).to_be_bytes();
-                let value = nanoid::nanoid!();
-                tree.insert(key, value.as_bytes())?;
-            }
-
-            assert_eq!(tree.len()?, ITEM_COUNT * 2);
-            assert_eq!(tree.iter().flat_map(Guard::key).count(), ITEM_COUNT * 2);
-            assert_eq!(
-                tree.iter().rev().flat_map(Guard::key).count(),
-                ITEM_COUNT * 2,
-            );
-        }
-
-        for _ in 0..3 {
-            let db = Database::builder(&folder).open()?;
-
-            let tree = db.keyspace("default", KeyspaceCreateOptions::default)?;
-
-            assert!(path.try_exists()?);
-            assert!(db.meta_keyspace.len()? > 0);
-
-            assert_eq!(tree.len()?, ITEM_COUNT * 2);
-            assert_eq!(tree.iter().flat_map(Guard::key).count(), ITEM_COUNT * 2);
-            assert_eq!(
-                tree.iter().rev().flat_map(Guard::key).count(),
-                ITEM_COUNT * 2,
-            );
-        }
-
-        {
-            let db = Database::builder(&folder).open()?;
-
-            let tree = db.keyspace("default", KeyspaceCreateOptions::default)?;
-            assert!(path.try_exists()?);
-            assert!(db.meta_keyspace.len()? > 0);
-
-            db.delete_keyspace(tree)?;
-            assert!(!path.try_exists()?);
-            assert_eq!(0, db.meta_keyspace.len()?);
-        }
-
-        {
-            let db = Database::builder(&folder).open()?;
-            assert!(!path.try_exists()?);
-            assert_eq!(0, db.meta_keyspace.len()?);
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn tx_keyspace_delete() -> crate::Result<()> {
-        let folder = tempfile::tempdir()?;
-
-        let path;
-
-        {
-            let db = SingleWriterTxDatabase::builder(&folder).open()?;
-
-            let tree = db.keyspace("default", KeyspaceCreateOptions::default)?;
-            path = tree.path();
-
-            assert!(path.try_exists()?);
-
-            for x in 0..ITEM_COUNT as u64 {
-                let key = x.to_be_bytes();
-                let value = nanoid::nanoid!();
-                tree.insert(key, value.as_bytes())?;
-            }
-
-            for x in 0..ITEM_COUNT as u64 {
-                let key: [u8; 8] = (x + ITEM_COUNT as u64).to_be_bytes();
-                let value = nanoid::nanoid!();
-                tree.insert(key, value.as_bytes())?;
-            }
-
-            assert_eq!(db.read_tx().len(&tree)?, ITEM_COUNT * 2);
-            assert_eq!(
-                db.read_tx().iter(&tree).flat_map(Guard::key).count(),
-                ITEM_COUNT * 2,
-            );
-            assert_eq!(
-                db.read_tx().iter(&tree).rev().flat_map(Guard::key).count(),
-                ITEM_COUNT * 2,
-            );
-        }
-
-        for _ in 0..3 {
-            let db = SingleWriterTxDatabase::builder(&folder).open()?;
-
-            let tree = db.keyspace("default", KeyspaceCreateOptions::default)?;
-
-            assert_eq!(db.read_tx().len(&tree)?, ITEM_COUNT * 2);
-            assert_eq!(
-                db.read_tx().iter(&tree).flat_map(Guard::key).count(),
-                ITEM_COUNT * 2,
-            );
-            assert_eq!(
-                db.read_tx().iter(&tree).rev().flat_map(Guard::key).count(),
-                ITEM_COUNT * 2,
-            );
-
-            assert!(path.try_exists()?);
-        }
-
-        {
-            let db = SingleWriterTxDatabase::builder(&folder).open()?;
-
-            {
-                let tree = db.keyspace("default", KeyspaceCreateOptions::default)?;
-
-                assert!(path.try_exists()?);
-
-                db.inner().delete_keyspace(tree.inner().clone())?;
-            }
-
-            assert!(!path.try_exists()?);
-        }
-
-        {
-            let _db = Database::builder(&folder).open()?;
-            assert!(!path.try_exists()?);
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn keyspace_delete_and_reopening_behavior() -> crate::Result<()> {
-        let keyspace_name = "default";
-        let folder = tempfile::tempdir()?;
-
-        let keyspace_exists = |id: u64| -> std::io::Result<bool> {
-            folder
-                .path()
-                .join("keyspaces")
-                .join(id.to_string())
-                .try_exists()
-        };
-
-        let db = Database::builder(&folder).open()?;
-        assert!(!keyspace_exists(1)?);
-
-        let keyspace = db.keyspace(keyspace_name, KeyspaceCreateOptions::default)?;
-        assert!(keyspace_exists(1)?);
-
-        db.delete_keyspace(keyspace)?;
-        assert!(!keyspace_exists(1)?);
-
-        assert!(db
-            .keyspace("default", KeyspaceCreateOptions::default)
-            .is_ok());
-        assert!(keyspace_exists(2)?);
-
-        Ok(())
+        Self::finish_publication(
+            ingestion,
+            keyspace.supervisor.snapshot_tracker.get_seqno_safe_to_gc(),
+        )
     }
 }

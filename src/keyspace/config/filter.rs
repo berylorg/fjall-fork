@@ -3,7 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::keyspace::config::{DecodeConfig, EncodeConfig};
-use byteorder::{ReadBytesExt, WriteBytesExt};
+use byteorder::WriteBytesExt;
 
 impl EncodeConfig for crate::config::FilterPolicy {
     fn encode(&self) -> crate::Slice {
@@ -44,50 +44,57 @@ impl EncodeConfig for crate::config::FilterPolicy {
 }
 
 impl DecodeConfig for crate::config::FilterPolicy {
-    fn decode(mut bytes: &[u8]) -> crate::Result<Self> {
-        let len = bytes.read_u8()?;
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        let (item_count, mut remaining) =
+            bytes.split_first().ok_or(crate::Error::unrecoverable())?;
+        if *item_count == 0 {
+            return Err(crate::Error::unrecoverable());
+        }
 
-        let mut v = vec![];
-
-        for _ in 0..len {
-            let tag = bytes.read_u8()?;
-
+        let mut policy = Vec::with_capacity(usize::from(*item_count));
+        for _ in 0..*item_count {
+            let (tag, next) = remaining
+                .split_first()
+                .ok_or(crate::Error::unrecoverable())?;
+            remaining = next;
             match tag {
-                0 => {
-                    v.push(crate::config::FilterPolicyEntry::None);
-                }
+                0 => policy.push(crate::config::FilterPolicyEntry::None),
                 1 => {
-                    let policy_type = bytes.read_u8()?;
+                    let (policy_type, next) = remaining
+                        .split_first()
+                        .ok_or(crate::Error::unrecoverable())?;
+                    let encoded: [u8; size_of::<f32>()] = next
+                        .get(..size_of::<f32>())
+                        .and_then(|value| value.try_into().ok())
+                        .ok_or(crate::Error::unrecoverable())?;
+                    remaining = next
+                        .get(size_of::<f32>()..)
+                        .ok_or(crate::Error::unrecoverable())?;
 
-                    let policy = match policy_type {
-                        0 => {
-                            let bits = bytes.read_f32::<byteorder::LittleEndian>()?;
-
-                            crate::config::FilterPolicyEntry::Bloom(
-                                crate::config::BloomConstructionPolicy::BitsPerKey(bits),
-                            )
+                    let value = f32::from_le_bytes(encoded);
+                    if !value.is_finite() {
+                        return Err(crate::Error::unrecoverable());
+                    }
+                    let bloom = match policy_type {
+                        0 if value >= 0.0 => {
+                            crate::config::BloomConstructionPolicy::BitsPerKey(value)
                         }
-                        1 => {
-                            let value = bytes.read_f32::<byteorder::LittleEndian>()?;
-
-                            crate::config::FilterPolicyEntry::Bloom(
-                                crate::config::BloomConstructionPolicy::FalsePositiveRate(value),
-                            )
+                        1 if value >= 0.0 && value < 1.0 => {
+                            crate::config::BloomConstructionPolicy::FalsePositiveRate(value)
                         }
-                        _ => {
-                            panic!("unknown bloom filter policy type: {policy_type}");
-                        }
+                        _ => return Err(crate::Error::unrecoverable()),
                     };
-
-                    v.push(policy);
+                    policy.push(crate::config::FilterPolicyEntry::Bloom(bloom));
                 }
-                _ => {
-                    panic!("unknown filter policy tag: {tag}");
-                }
+                _ => return Err(crate::Error::unrecoverable()),
             }
         }
 
-        Ok(Self::new(v))
+        if !remaining.is_empty() {
+            return Err(crate::Error::unrecoverable());
+        }
+
+        Ok(Self::new(policy))
     }
 }
 
@@ -104,6 +111,9 @@ mod tests {
             ),
             crate::config::FilterPolicyEntry::Bloom(
                 crate::config::BloomConstructionPolicy::FalsePositiveRate(0.01),
+            ),
+            crate::config::FilterPolicyEntry::Bloom(
+                crate::config::BloomConstructionPolicy::FalsePositiveRate(0.0),
             ),
             crate::config::FilterPolicyEntry::None,
         ]);

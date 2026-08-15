@@ -40,8 +40,8 @@ fn main() -> fjall::Result<()> {
 
                         let task_id = std::str::from_utf8(&key).unwrap().to_owned();
 
-                        tx.remove(&src, key.clone());
-                        tx.insert(&dst, key, value);
+                        tx.remove(&src, key.clone())?;
+                        tx.insert(&dst, key, value)?;
 
                         tx.commit()?;
 
